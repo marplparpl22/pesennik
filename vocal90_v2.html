@@ -3566,7 +3566,8 @@
                 <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-bottom: 12px;">
                     <div>
                         <label style="display: block; font-size: 12.5px; color: var(--text-muted); margin-bottom: 4px;">Название *</label>
-                        <input type="text" id="sb-ed-title" class="g-song-title-input" maxlength="200" style="margin-bottom: 0;" placeholder="Например: Группа крови">
+                        <input type="text" id="sb-ed-title" class="g-song-title-input" maxlength="200" style="margin-bottom: 0;" placeholder="Например: Группа крови" aria-describedby="sb-ed-title-err">
+                        <div id="sb-ed-title-err" role="alert" style="display: none; color: var(--rose); font-size: 14px; font-weight: 700; margin-top: 6px;">↑ Впишите сюда название песни и снова нажмите «Сохранить»</div>
                     </div>
                     <div>
                         <label style="display: block; font-size: 12.5px; color: var(--text-muted); margin-bottom: 4px;">Исполнитель</label>
@@ -14997,6 +14998,7 @@ async function unpackSongbook(blob) {
 
                 document.getElementById('sb-ed-title').value = sbDraft.title || '';
                 document.getElementById('sb-ed-artist').value = sbDraft.artist || '';
+                showSongTitleError(false);
                 document.getElementById('sb-ed-save-err').classList.remove('visible');
                 document.getElementById('sb-ed-link-err').classList.remove('visible');
                 document.getElementById('sb-ed-file-err').classList.remove('visible');
@@ -15651,6 +15653,12 @@ async function unpackSongbook(blob) {
                 }
             });
 
+            function showSongTitleError(on) {
+                document.getElementById('sb-ed-title-err').style.display = on ? 'block' : 'none';
+                document.getElementById('sb-ed-title').style.borderColor = on ? 'var(--rose)' : '';
+            }
+            document.getElementById('sb-ed-title').addEventListener('input', () => showSongTitleError(false));
+
             document.getElementById('sb-ed-btn-save').addEventListener('click', async () => {
                 const errEl = document.getElementById('sb-ed-save-err');
                 errEl.classList.remove('visible');
@@ -15663,8 +15671,11 @@ async function unpackSongbook(blob) {
 
                 const cleaned = cleanSong(sbDraft);
                 if (!cleaned) {
-                    errEl.textContent = 'Напишите название песни.';
-                    errEl.classList.add('visible');
+                    // Поле названия в самом верху формы: ведём к нему, а не пишем внизу
+                    showSongTitleError(true);
+                    const titleEl = document.getElementById('sb-ed-title');
+                    titleEl.focus({ preventScroll: true });
+                    titleEl.scrollIntoView({ block: 'center' });
                     return;
                 }
 
