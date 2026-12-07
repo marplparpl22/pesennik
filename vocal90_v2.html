@@ -3382,7 +3382,7 @@
             <!-- ЭКРАН 1: СПИСОК ПЕСЕН -->
             <div id="sb-list-screen" class="card">
                 <div id="sb-ios-hint" class="sb-banner-box" style="display: none;">
-                    <span>📱 Сначала добавьте песенник на экран: «Поделиться» → «На экран «Домой». Потом откройте его со значка и загрузите песни там.</span>
+                    <span>📱 Сначала добавьте песенник на экран: «Поделиться» → «На экран «Домой». Потом откройте его со значка и свяжите с Mac.</span>
                     <button type="button" id="sb-ios-hint-close" class="btn btn-ghost btn-sm sb-touch-btn">✕</button>
                 </div>
 
@@ -3406,6 +3406,35 @@
                         <button type="button" id="sb-btn-export-open" class="btn btn-ghost btn-sm sb-touch-btn">💾 Сохранить копию</button>
                         <button type="button" id="sb-btn-import-pick" class="btn btn-ghost btn-sm sb-touch-btn">📥 Загрузить копию</button>
                         <input type="file" id="sb-import-file-input" style="display: none;">
+                    </div>
+                </div>
+
+                <div id="sb-sync-box" class="sb-banner-box" style="align-items: center;">
+                    <span id="sb-sync-text"></span>
+                    <button type="button" id="sb-sync-open" class="btn btn-sky btn-sm sb-touch-btn" style="flex-shrink: 0;"></button>
+                </div>
+                <div id="sb-sync-panel" class="inset-box" style="display: none; margin-bottom: 12px;">
+                    <div id="sb-sync-setup" style="display: none;">
+                        <p style="margin-bottom: 10px;">Нужен ключ к закрытому хранилищу песен на GitHub. Это делается один раз.</p>
+                        <button type="button" id="sb-sync-make" class="btn btn-ghost btn-sm sb-touch-btn" style="margin-bottom: 10px;">1. Создать ключ на GitHub</button>
+                        <div style="display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px;">
+                            <input type="password" id="sb-sync-key" class="sb-search-input" autocomplete="off" placeholder="2. Вставьте сюда ключ">
+                            <button type="button" id="sb-sync-connect" class="btn btn-emerald btn-sm sb-touch-btn">3. Подключить</button>
+                        </div>
+                    </div>
+                    <div id="sb-sync-show" style="display: none;">
+                        <p style="margin-bottom: 10px;">На iPhone откройте программу со значка, раздел «Песенник», нажмите «📷 Связать с Mac» и наведите камеру на этот код.</p>
+                        <canvas id="sb-sync-code" style="display: block; width: 340px; max-width: 100%; border-radius: 8px; margin-bottom: 10px;"></canvas>
+                        <p style="font-size: 12.5px; color: var(--text-muted); margin-bottom: 10px;">В коде – ключ к вашим песням. Не показывайте его посторонним и не присылайте его снимок.</p>
+                    </div>
+                    <div id="sb-sync-camera" style="display: none;">
+                        <p style="margin-bottom: 10px;">На Mac в «Песеннике» нажмите «Настроить», там появится код. Наведите на него камеру.</p>
+                        <video id="sb-sync-video" playsinline muted style="display: block; width: 100%; max-width: 420px; aspect-ratio: 1; object-fit: cover; border-radius: 8px; background: #000; margin-bottom: 10px;"></video>
+                    </div>
+                    <div id="sb-sync-err" class="mic-error-box" style="margin-bottom: 10px;"></div>
+                    <div class="warmup-btn-row">
+                        <button type="button" id="sb-sync-close" class="btn btn-ghost btn-sm sb-touch-btn">Закрыть</button>
+                        <button type="button" id="sb-sync-off" class="btn btn-ghost btn-sm sb-touch-btn" style="display: none; color: var(--rose);">Отключить перенос</button>
                     </div>
                 </div>
 
@@ -4800,6 +4829,391 @@ async function unpackSongbook(blob) {
     return { songs, files };
 }
 /* SONGBOOK-END */
+
+/* SYNC-START */
+// Автоматический перенос песен между устройствами через закрытое хранилище на GitHub.
+// В хранилище: songs/<id>.json – песня или отметка { id, deletedAt }, files/<id> – PDF, картинка или звук.
+const SYNC_REPO = 'marplparpl22/pesennik-songs';
+const SYNC_FILE_MAX = 40 * 1024 * 1024;
+const SYNC_KEY_RE = /^github_pat_[A-Za-z0-9_]{60,90}$/;
+
+function syncError(code, message) { return Object.assign(new Error(message), { code }); }
+
+// Связь с хранилищем. net – функция запроса браузера
+function createSyncApi(key, net) {
+    const call = async (path, options = {}) => {
+        let res;
+        try {
+            res = await net(`https://api.github.com/repos/${SYNC_REPO}/${path}`, {
+                cache: 'no-store', ...options,
+                headers: { Authorization: `Bearer ${key}`, Accept: options.accept || 'application/vnd.github+json' }
+            });
+        } catch (e) { throw syncError('offline', 'Нет связи с интернетом'); }
+        if (res.ok) return res;
+        if (res.status === 401) throw syncError('key', 'Ключ не подходит или отключён');
+        if (res.status === 409 || res.status === 422) throw syncError('conflict', 'Хранилище изменилось');
+        if (res.status === 404) throw syncError('key', 'У ключа нет доступа к хранилищу песен');
+        if (res.status === 403 && res.headers.get('x-ratelimit-remaining') !== '0' && !res.headers.get('retry-after')) throw syncError('key', 'Ключу не разрешено записывать песни');
+        throw syncError('busy', 'Хранилище временно не отвечает');
+    };
+    return {
+        async list() {
+            const data = await (await call('git/trees/HEAD?recursive=1')).json();
+            return new Map(data.tree.filter(t => t.type === 'blob').map(t => [t.path, t.sha]));
+        },
+        async read(sha) { return (await call(`git/blobs/${sha}`, { accept: 'application/vnd.github.raw+json' })).arrayBuffer(); },
+        async write(path, data, sha) {
+            const url = await new Promise((resolve, reject) => {
+                const r = new FileReader();
+                r.onload = () => resolve(r.result);
+                r.onerror = () => reject(r.error);
+                r.readAsDataURL(new Blob([data]));
+            });
+            const body = { message: 'Песенник', content: url.slice(url.indexOf(',') + 1) };
+            if (sha) body.sha = sha;
+            return (await (await call(`contents/${path}`, { method: 'PUT', body: JSON.stringify(body) })).json()).content.sha;
+        }
+    };
+}
+
+// Один проход: забрать новое, отправить своё. memo – что известно о хранилище: { remote: { id: { sha, stamp } }, deleted: { id: время } }.
+// db: songs(), fileKeys(), file(id), commit(песни, удалить песни, файлы, удалить файлы). canApply() – можно ли сейчас менять песни
+async function syncSongs({ api, db, memo, saveMemo, canApply }) {
+    const result = { got: 0, sent: 0, removed: 0, changed: [], tooBig: [], again: false };
+    const stampOf = s => `${s.updatedAt}:${s.statusAt}`;
+    const lastEdit = s => Math.max(s.updatedAt, s.statusAt);
+    const tree = await api.list();
+
+    // 1. Что изменилось в хранилище
+    const incoming = [], gone = [], fresh = {};
+    for (const [path, sha] of tree) {
+        const m = /^songs\/([\w-]{1,64})\.json$/.exec(path);
+        if (!m || (memo.remote[m[1]] && memo.remote[m[1]].sha === sha)) continue;
+        let raw = null;
+        const bytes = await api.read(sha);
+        try { raw = JSON.parse(new TextDecoder().decode(bytes)); } catch (e) {}
+        const song = raw && raw.id === m[1] ? cleanSong(raw) : null;
+        if (raw && raw.id === m[1] && Number.isFinite(raw.deletedAt)) {
+            gone.push({ id: raw.id, at: raw.deletedAt });
+            fresh[raw.id] = { sha, stamp: 'deleted' };
+        } else if (song) {
+            incoming.push(song);
+            fresh[song.id] = { sha, stamp: stampOf(song) };
+        } else fresh[m[1]] = { sha, stamp: 'bad' };
+    }
+
+    // 2. Слить со своими. Побеждает более поздняя правка, удаление – тоже правка
+    if (!canApply()) return { ...result, again: true };
+    let songs = (await db.songs()).map(cleanSong).filter(Boolean);
+    const before = new Map(songs.map(s => [s.id, s]));
+    const drop = [];
+    for (const g of gone) {
+        memo.deleted[g.id] = Math.max(memo.deleted[g.id] || 0, g.at);
+        if (before.has(g.id) && lastEdit(before.get(g.id)) <= g.at) drop.push(g.id);
+    }
+    const merged = mergeSongs(songs, incoming.filter(s => !(memo.deleted[s.id] >= lastEdit(s))));
+    const put = [...merged.added, ...merged.updated];
+    const after = new Map(before);
+    put.forEach(s => after.set(s.id, s));
+    drop.forEach(id => after.delete(id));
+    songs = [...after.values()];
+    if (put.length || drop.length) {
+        const needed = new Set(songs.flatMap(s => s.files.map(f => f.id)));
+        const unused = [...drop, ...put.map(s => s.id)].flatMap(id => (before.has(id) ? before.get(id).files.map(f => f.id) : [])).filter(id => !needed.has(id));
+        if (!canApply()) return { ...result, again: true };
+        await db.commit(put, drop, [], unused);
+        result.got += put.length;
+        result.removed += drop.length;
+        result.changed.push(...put.map(s => s.id), ...drop);
+    }
+    Object.assign(memo.remote, fresh);
+    saveMemo();
+
+    // 3. Файлы: скачать недостающие, отправить свои. Файл с одним id никогда не меняется
+    const have = await db.fileKeys();
+    for (const s of songs) for (const f of s.files) {
+        const path = `files/${f.id}`;
+        if (!have.has(f.id) && tree.has(path)) {
+            const data = await api.read(tree.get(path));
+            // пока файл скачивался, песню могли удалить
+            const still = (await db.songs()).some(x => x.id === s.id && (x.files || []).some(y => y.id === f.id));
+            if (still) { await db.commit([], [], [{ id: f.id, data }], []); result.changed.push(s.id); }
+        } else if (have.has(f.id) && !tree.has(path)) {
+            const rec = await db.file(f.id);
+            if (!rec) continue;
+            const size = rec.data.byteLength === undefined ? rec.data.size : rec.data.byteLength;
+            if (size > SYNC_FILE_MAX) { result.tooBig.push(f.name); continue; }
+            try { tree.set(path, await api.write(path, rec.data)); } catch (e) {
+                if (e.code !== 'conflict') throw e;
+                result.again = true;
+            }
+        }
+    }
+
+    // 4. Песни и отметки об удалении
+    const send = async (id, value, stamp) => {
+        const path = `songs/${id}.json`;
+        try {
+            const sha = await api.write(path, new TextEncoder().encode(JSON.stringify(value)), tree.get(path));
+            memo.remote[id] = { sha, stamp };
+            saveMemo();
+            result.sent++;
+        } catch (e) {
+            if (e.code !== 'conflict') throw e;
+            result.again = true;
+        }
+    };
+    for (const s of songs) if (!memo.remote[s.id] || memo.remote[s.id].stamp !== stampOf(s)) await send(s.id, s, stampOf(s));
+    for (const [id, at] of Object.entries(memo.deleted)) {
+        if (!after.has(id) && tree.has(`songs/${id}.json`) && memo.remote[id] && memo.remote[id].stamp !== 'deleted') await send(id, { id, deletedAt: at }, 'deleted');
+    }
+    return result;
+}
+
+// ---------- Код на экране Mac, который снимает камера телефона ----------
+// Обычный QR-код одного размера: версия 5 (37 × 37), уровень L, маска 0, до 106 байт
+const QR_SIZE = 37, QR_DATA = 108, QR_EC = 26;
+const QR_EXP = [], QR_LOG = [];
+for (let i = 0, x = 1; i < 255; i++) { QR_EXP[i] = QR_EXP[i + 255] = x; QR_LOG[x] = i; x = (x << 1) ^ (x & 128 ? 285 : 0); }
+const qrMul = (a, b) => (a && b ? QR_EXP[QR_LOG[a] + QR_LOG[b]] : 0);
+
+// Служебные клетки: -1 – место для данных, 0 и 1 – постоянные
+function qrFrame() {
+    const g = Array.from({ length: QR_SIZE }, () => new Array(QR_SIZE).fill(-1));
+    const set = (r, c, v) => { if (r >= 0 && c >= 0 && r < QR_SIZE && c < QR_SIZE) g[r][c] = v ? 1 : 0; };
+    for (const [r0, c0] of [[0, 0], [0, 30], [30, 0]]) for (let r = -1; r < 8; r++) for (let c = -1; c < 8; c++) {
+        const d = Math.max(Math.abs(r - 3), Math.abs(c - 3));
+        set(r0 + r, c0 + c, d === 3 || d < 2);
+    }
+    for (let i = 8; i < 29; i++) { g[6][i] = g[i][6] = i % 2 ? 0 : 1; }
+    for (let r = -2; r < 3; r++) for (let c = -2; c < 3; c++) set(30 + r, 30 + c, Math.max(Math.abs(r), Math.abs(c)) !== 1);
+    const format = '111011111000100';
+    const bit = i => Number(format[i]);
+    for (let i = 0; i < 6; i++) { g[8][i] = bit(i); g[i][8] = bit(14 - i); }
+    g[8][7] = bit(6); g[8][8] = bit(7); g[7][8] = bit(8);
+    for (let i = 0; i < 7; i++) g[36 - i][8] = bit(i);
+    for (let i = 7; i < 15; i++) g[8][22 + i] = bit(i);
+    g[29][8] = 1;
+    return g;
+}
+
+// Порядок клеток с данными: змейкой справа налево
+function qrPath() {
+    const g = qrFrame(), path = [];
+    let up = true;
+    for (let c = 36; c > 0; c -= 2) {
+        if (c === 6) c--;
+        for (let i = 0; i < QR_SIZE; i++) for (const cc of [c, c - 1]) {
+            const r = up ? 36 - i : i;
+            if (g[r][cc] < 0) path.push([r, cc]);
+        }
+        up = !up;
+    }
+    return path;
+}
+
+function qrEncode(text) {
+    const bytes = new TextEncoder().encode(text);
+    if (bytes.length > 106) throw new Error('Слишком длинный код');
+    const bits = [];
+    const add = (v, n) => { for (let i = n - 1; i >= 0; i--) bits.push((v >> i) & 1); };
+    add(4, 4); add(bytes.length, 8); bytes.forEach(b => add(b, 8)); add(0, 4);
+    const data = [];
+    for (let i = 0; i < bits.length; i += 8) data.push(parseInt(bits.slice(i, i + 8).join(''), 2));
+    for (let p = 0xec; data.length < QR_DATA; p ^= 0xec ^ 0x11) data.push(p);
+    let gen = [1];
+    for (let i = 0; i < QR_EC; i++) {
+        const next = new Array(gen.length + 1).fill(0);
+        gen.forEach((v, j) => { next[j] ^= v; next[j + 1] ^= qrMul(v, QR_EXP[i]); });
+        gen = next;
+    }
+    const rest = [...data, ...new Array(QR_EC).fill(0)];
+    for (let i = 0; i < QR_DATA; i++) { const k = rest[i]; if (k) gen.forEach((v, j) => { rest[i + j] ^= qrMul(v, k); }); }
+    const all = [...data, ...rest.slice(QR_DATA)], g = qrFrame();
+    qrPath().forEach(([r, c], i) => {
+        const b = i >> 3 < all.length ? (all[i >> 3] >> (7 - i % 8)) & 1 : 0;
+        g[r][c] = b ^ ((r + c) % 2 ? 0 : 1);
+    });
+    return g;
+}
+
+// Исправить ошибки чтения. Не получилось -> null
+function qrRepair(code) {
+    const n = code.length, synd = [];
+    for (let i = 0; i < QR_EC; i++) synd.push(code.reduce((a, v) => qrMul(a, QR_EXP[i]) ^ v, 0));
+    if (!synd.some(Boolean)) return code;
+    let loc = [1], old = [1], L = 0, m = 1, b = 1;
+    for (let k = 0; k < QR_EC; k++) {
+        let d = synd[k];
+        for (let i = 1; i <= L; i++) d ^= qrMul(loc[i] || 0, synd[k - i]);
+        if (!d) { m++; continue; }
+        const f = QR_EXP[(QR_LOG[d] + 255 - QR_LOG[b]) % 255], prev = loc.slice();
+        old.forEach((v, i) => { loc[i + m] = (loc[i + m] || 0) ^ qrMul(v, f); });
+        for (let i = 0; i < loc.length; i++) loc[i] = loc[i] || 0;
+        if (2 * L <= k) { L = k + 1 - L; old = prev; b = d; m = 1; } else m++;
+    }
+    if (L > QR_EC / 2) return null;
+    const evalAt = (poly, x) => poly.reduceRight((a, v) => qrMul(a, x) ^ v, 0);
+    const omega = [];
+    for (let i = 0; i < QR_EC; i++) { let v = 0; for (let j = 0; j <= i; j++) v ^= qrMul(loc[j] || 0, synd[i - j]); omega.push(v); }
+    const out = code.slice();
+    let found = 0;
+    for (let p = 0; p < n; p++) {
+        const inv = QR_EXP[(255 - (n - 1 - p)) % 255];
+        if (evalAt(loc, inv)) continue;
+        found++;
+        let den = 0;
+        for (let i = 1; i < loc.length; i += 2) { let v = loc[i]; for (let j = 1; j < i; j++) v = qrMul(v, inv); den ^= v; }
+        if (!den) return null;
+        out[p] ^= qrMul(QR_EXP[n - 1 - p], qrMul(evalAt(omega, inv), QR_EXP[255 - QR_LOG[den]]));
+    }
+    if (found !== L) return null;
+    for (let i = 0; i < QR_EC; i++) if (out.reduce((a, v) => qrMul(a, QR_EXP[i]) ^ v, 0)) return null;
+    return out;
+}
+
+// Клетки 0/1 -> текст или null
+function qrRead(at) {
+    const code = new Array(QR_DATA + QR_EC).fill(0);
+    qrPath().forEach(([r, c], i) => { if (i >> 3 < code.length) code[i >> 3] |= (at(r, c) ^ ((r + c) % 2 ? 0 : 1)) << (7 - i % 8); });
+    const d = qrRepair(code);
+    if (!d || d[0] >> 4 !== 4) return null;
+    const len = ((d[0] & 15) << 4) | (d[1] >> 4);
+    if (len > 106) return null;
+    const bytes = [];
+    for (let i = 0; i < len; i++) bytes.push(((d[i + 1] & 15) << 4) | (d[i + 2] >> 4));
+    return new TextDecoder().decode(new Uint8Array(bytes));
+}
+
+// Найти код на снимке: rgba, ширина, высота -> текст или null
+function qrScan(rgba, w, h) {
+    // тёмное – то, что темнее окружения: свет на снимке бывает неровным
+    const gray = new Float64Array(w * h), sum = new Float64Array((w + 1) * (h + 1));
+    for (let y = 0; y < h; y++) for (let x = 0, line = 0; x < w; x++) {
+        const i = y * w + x;
+        gray[i] = rgba[i * 4] * 0.3 + rgba[i * 4 + 1] * 0.59 + rgba[i * 4 + 2] * 0.11;
+        line += gray[i];
+        sum[(y + 1) * (w + 1) + x + 1] = sum[y * (w + 1) + x + 1] + line;
+    }
+    const rad = Math.max(8, Math.round(Math.min(w, h) / 14)), dark = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        const x0 = Math.max(0, x - rad), x1 = Math.min(w, x + rad + 1), y0 = Math.max(0, y - rad), y1 = Math.min(h, y + rad + 1);
+        const mean = (sum[y1 * (w + 1) + x1] - sum[y0 * (w + 1) + x1] - sum[y1 * (w + 1) + x0] + sum[y0 * (w + 1) + x0]) / ((x1 - x0) * (y1 - y0));
+        dark[y * w + x] = gray[y * w + x] < mean * 0.95 ? 1 : 0;
+    }
+    const isDark = (x, y) => { x = Math.round(x); y = Math.round(y); return x >= 0 && y >= 0 && x < w && y < h ? dark[y * w + x] : 0; };
+
+    // угловые квадраты: полосы 1:1:3:1:1
+    const ratioOk = runs => {
+        const unit = runs.reduce((a, v) => a + v, 0) / 7;
+        return unit >= 1 && [1, 1, 3, 1, 1].every((k, i) => Math.abs(runs[i] - k * unit) < unit * (k === 3 ? 1.2 : 0.75)) ? unit : 0;
+    };
+    const cross = (x, y, dx, dy) => {
+        if (!isDark(x, y)) return null;
+        const arm = dir => {
+            const runs = [0, 0, 0];
+            let k = 0;
+            for (let s = dir > 0 ? 0 : 1; ; s++) {
+                const px = x + dx * dir * s, py = y + dy * dir * s;
+                if (px < 0 || py < 0 || px >= w || py >= h) return k === 2 ? runs : null;
+                if (isDark(px, py) !== (k % 2 ? 0 : 1)) { if (++k > 2) return runs; }
+                runs[k]++;
+            }
+        };
+        const a = arm(-1), b = arm(1);
+        if (!a || !b) return null;
+        const unit = ratioOk([a[2], a[1], a[0] + b[0], b[1], b[2]]);
+        return unit ? { unit, shift: (b[0] - a[0] - 1) / 2 } : null;
+    };
+    const spots = [];
+    for (let y = 0; y < h; y++) {
+        const runs = [], ends = [];
+        for (let x = 0, from = 0; x <= w; x++) {
+            if (x < w && x > from && dark[y * w + x] === dark[y * w + from]) continue;
+            if (x === from) continue;
+            runs.push(x - from); ends.push(x);
+            const last = dark[y * w + from];
+            from = x;
+            if (!last || runs.length < 5 || !ratioOk(runs.slice(-5))) continue;
+            const n = runs.length;
+            let cx = ends[n - 3] - runs[n - 3] / 2 - 0.5;
+            const v = cross(Math.round(cx), y, 0, 1);
+            if (!v) continue;
+            const cy = y + v.shift, hz = cross(Math.round(cx), Math.round(cy), 1, 0);
+            if (!hz || hz.unit > v.unit * 2 || v.unit > hz.unit * 2) continue;
+            cx = Math.round(cx) + hz.shift;
+            const unit = (hz.unit + v.unit) / 2;
+            const near = spots.find(s => Math.hypot(s.x - cx, s.y - cy) < s.unit * 2.5);
+            if (near) {
+                near.x = (near.x * near.n + cx) / (near.n + 1); near.y = (near.y * near.n + cy) / (near.n + 1);
+                near.unit = (near.unit * near.n + unit) / (near.n + 1); near.n++;
+            } else spots.push({ x: cx, y: cy, unit, n: 1 });
+        }
+    }
+    const best = spots.sort((a, b) => b.n - a.n).slice(0, 8);
+
+    // перевод клеток в точки снимка по четырём парам точек
+    const transform = (from, to) => {
+        const m = [];
+        from.forEach(([u, v], i) => { const [x, y] = to[i]; m.push([u, v, 1, 0, 0, 0, -u * x, -v * x, x], [0, 0, 0, u, v, 1, -u * y, -v * y, y]); });
+        for (let c = 0; c < 8; c++) {
+            let p = c;
+            for (let r = c + 1; r < 8; r++) if (Math.abs(m[r][c]) > Math.abs(m[p][c])) p = r;
+            if (Math.abs(m[p][c]) < 1e-9) return null;
+            [m[c], m[p]] = [m[p], m[c]];
+            for (let r = 0; r < 8; r++) if (r !== c) { const k = m[r][c] / m[c][c]; for (let j = c; j < 9; j++) m[r][j] -= k * m[c][j]; }
+        }
+        const s = m.map((row, i) => row[8] / row[i]);
+        return (u, v) => { const d = s[6] * u + s[7] * v + 1; return [(s[0] * u + s[1] * v + s[2]) / d, (s[3] * u + s[4] * v + s[5]) / d]; };
+    };
+    const readWith = map => map && qrRead((r, c) => {
+        let votes = 0;
+        for (const [dx, dy] of [[0, 0], [0.2, 0], [-0.2, 0], [0, 0.2], [0, -0.2]]) { const [x, y] = map(c + 0.5 + dx, r + 0.5 + dy); votes += isDark(x, y); }
+        return votes > 2 ? 1 : 0;
+    });
+    for (let i = 0; i < best.length; i++) for (let j = i + 1; j < best.length; j++) for (let k = j + 1; k < best.length; k++) {
+        const t = [best[i], best[j], best[k]], dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+        if (Math.max(...t.map(p => p.unit)) > 1.8 * Math.min(...t.map(p => p.unit))) continue;
+        // верхний левый угол – напротив самой длинной стороны
+        const sides = [dist(t[1], t[2]), dist(t[0], t[2]), dist(t[0], t[1])], top = sides.indexOf(Math.max(...sides));
+        const a = t[top];
+        let [b, c] = t.filter((_, n) => n !== top);
+        if ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) < 0) [b, c] = [c, b];
+        const ab = dist(a, b), ac = dist(a, c);
+        if (ab > ac * 1.7 || ac > ab * 1.7) continue;
+        const unit = (ab + ac) / 60;
+        if (unit < 1.3) continue;
+        const corners = [[3.5, 3.5], [33.5, 3.5], [3.5, 33.5]], points = [a, b, c].map(p => [p.x, p.y]);
+        const flat = transform([...corners, [33.5, 33.5]], [...points, [b.x + c.x - a.x, b.y + c.y - a.y]]);
+        if (!flat) continue;
+        // четвёртая точка – маленький квадрат, из-за наклона он бывает сдвинут
+        const [gx, gy] = flat(30.5, 30.5), ux = [(b.x - a.x) / 30, (b.y - a.y) / 30], uy = [(c.x - a.x) / 30, (c.y - a.y) / 30];
+        const found = [];
+        const reach = Math.ceil(unit * 7), step = Math.max(1, Math.floor(unit / 4));
+        for (let dy = -reach; dy <= reach; dy += step) for (let dx = -reach; dx <= reach; dx += step) {
+            let score = 0;
+            for (let r = -2; r < 3; r++) for (let q = -2; q < 3; q++) {
+                const want = Math.max(Math.abs(r), Math.abs(q)) === 1 ? 0 : 1;
+                if (isDark(gx + dx + ux[0] * q + uy[0] * r, gy + dy + ux[1] * q + uy[1] * r) === want) score++;
+            }
+            if (score >= 21) found.push({ x: gx + dx, y: gy + dy, score });
+        }
+        const groups = [];
+        found.sort((p, q) => q.score - p.score).forEach(p => {
+            const g = groups.find(o => Math.hypot(o.x - p.x, o.y - p.y) < unit * 1.2);
+            if (!g) groups.push({ x: p.x, y: p.y, sx: p.x, sy: p.y, n: 1, score: p.score });
+            else if (p.score === g.score) { g.sx += p.x; g.sy += p.y; g.n++; }
+        });
+        for (const g of groups.slice(0, 5)) {
+            const text = readWith(transform([...corners, [30.5, 30.5]], [...points, [g.sx / g.n, g.sy / g.n]]));
+            if (text !== null && text !== undefined) return text;
+        }
+        const text = readWith(flat);
+        if (text) return text;
+    }
+    return null;
+}
+/* SYNC-END */
 
         document.addEventListener('DOMContentLoaded', () => {
             'use strict';
@@ -14226,7 +14640,7 @@ async function unpackSongbook(blob) {
                 });
             }
 
-            async function sbDbCommit(songsToPut, songIdsToDelete, filesToPut, fileIdsToDelete) {
+            async function sbDbCommit(songsToPut, songIdsToDelete, filesToPut, fileIdsToDelete, fromSync = false) {
                 const db = await openSongbookDB();
                 return new Promise((resolve, reject) => {
                     const tx = db.transaction([SB_STORE_SONGS, SB_STORE_FILES], 'readwrite');
@@ -14236,7 +14650,7 @@ async function unpackSongbook(blob) {
                     (songIdsToDelete || []).forEach(id => sStore.delete(id));
                     (filesToPut || []).forEach(f => fStore.put(f));
                     (fileIdsToDelete || []).forEach(id => fStore.delete(id));
-                    tx.oncomplete = () => { db.close(); resolve(); };
+                    tx.oncomplete = () => { db.close(); if (!fromSync) noteSongbookChange(songIdsToDelete); resolve(); };
                     tx.onerror = () => { db.close(); reject(tx.error || new Error('Не удалось сохранить изменения в память браузера.')); };
                     tx.onabort = () => { db.close(); reject(tx.error || new Error('Сохранение отменено браузером.')); };
                 });
@@ -14333,6 +14747,7 @@ async function unpackSongbook(blob) {
             }
 
             function leaveSongbookTabCleanly() {
+                closeSyncPanel();
                 leaveSongViewResources();
                 stopGuitarSelfRecording();
                 sbCurrentSongId = null;
@@ -15993,6 +16408,248 @@ async function unpackSongbook(blob) {
                 }
             });
 
+            // ---------- Автоматический перенос песен между устройствами ----------
+            const SYNC_STORE = 'vocal90_sync_v1';
+            const SYNC_KEY_START = 'github_pat_', SYNC_CODE_START = 'V90:';
+            const sbIsPhone = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Mac/i.test(navigator.platform || ''));
+            const sbSync = { key: '', memo: { remote: {}, deleted: {} }, at: 0, error: '', tooBig: [], running: false, pending: false, timer: null };
+            const readSyncStore = () => { try { return JSON.parse(localStorage.getItem(SYNC_STORE)) || {}; } catch (e) { return {}; } };
+
+            function loadSyncStore() {
+                const d = readSyncStore();
+                sbSync.key = SYNC_KEY_RE.test(d.key || '') ? d.key : '';
+                sbSync.at = Number(d.at) || 0;
+                sbSync.memo = { remote: { ...(d.remote || {}) }, deleted: { ...(d.deleted || {}) } };
+            }
+
+            function saveSyncStore() {
+                // удаления из другой вкладки не теряем
+                for (const [id, at] of Object.entries(readSyncStore().deleted || {})) sbSync.memo.deleted[id] = Math.max(sbSync.memo.deleted[id] || 0, at);
+                try { localStorage.setItem(SYNC_STORE, JSON.stringify({ key: sbSync.key, at: sbSync.at, ...sbSync.memo })); } catch (e) { console.warn('Перенос песен:', e); }
+            }
+
+            // Любая запись песен, кроме самого переноса, приходит сюда
+            function noteSongbookChange(deletedIds) {
+                if (deletedIds && deletedIds.length) {
+                    deletedIds.forEach(id => { sbSync.memo.deleted[id] = Date.now(); });
+                    saveSyncStore();
+                }
+                syncSongbookSoon(800);
+            }
+
+            function syncSongbookSoon(ms) {
+                if (!sbSync.key) return;
+                clearTimeout(sbSync.timer);
+                sbSync.timer = setTimeout(runSongbookSync, ms);
+            }
+
+            async function runSongbookSync() {
+                if (!sbSync.key || !sbLoaded) return;
+                if (sbSync.running) { sbSync.pending = true; return; }
+                sbSync.running = true;
+                const key = sbSync.key;
+                let next = 60000;
+                renderSyncBox();
+                try {
+                    const round = () => syncSongs({
+                        api: createSyncApi(key, window.fetch.bind(window)),
+                        db: { songs: sbDbGetAllSongs, fileKeys: sbDbGetAllFileKeys, file: sbDbGetFile, commit: (s, ds, f, df) => sbDbCommit(s, ds, f, df, true) },
+                        memo: sbSync.memo,
+                        saveMemo: saveSyncStore,
+                        canApply: () => sbScreen !== 'edit' && sbSync.key === key
+                    });
+                    // две открытые вкладки не переносят одновременно
+                    const res = navigator.locks ? await navigator.locks.request('vocal90-sync', { ifAvailable: true }, lock => (lock ? round() : null)) : await round();
+                    if (res && sbSync.key === key) {
+                        sbSync.error = '';
+                        sbSync.tooBig = res.tooBig;
+                        if (res.again) next = 5000;
+                        else { sbSync.at = Date.now(); saveSyncStore(); }
+                        if (res.got) showToast(res.got === 1 ? '🔄 Песня пришла с другого устройства' : `🔄 Песен с другого устройства: ${res.got}`);
+                    }
+                } catch (err) {
+                    console.warn('Перенос песен:', err);
+                    if (sbSync.key === key) {
+                        sbSync.error = err.code === 'offline' ? 'Нет связи. Песни перенесутся, когда появится интернет.'
+                            : err.code === 'key' ? `${err.message}. Песни на этом устройстве целы.`
+                            : 'Сейчас не получилось, программа попробует ещё раз сама.';
+                    }
+                }
+                // и после ошибки: часть песен могла уже прийти
+                try {
+                    sbSongs = (await sbDbGetAllSongs()).map(cleanSong).filter(Boolean);
+                    if (sbScreen === 'view' && sbCurrentSongId && !sbSongs.some(s => s.id === sbCurrentSongId)) closeSongViewToList();
+                    else renderSongbookList();
+                } catch (e) { console.warn('Песенник IndexedDB:', e); }
+                sbSync.running = false;
+                if (sbSync.pending) { sbSync.pending = false; next = 500; }
+                renderSyncBox();
+                if (!document.hidden) syncSongbookSoon(next);
+            }
+
+            function renderSyncBox() {
+                const box = document.getElementById('sb-sync-box');
+                const inSafari = /iPhone|iPad|iPod/i.test(navigator.userAgent) && !navigator.standalone;
+                box.style.display = !sbSync.key && inSafari ? 'none' : 'flex';
+                const text = document.getElementById('sb-sync-text');
+                const open = document.getElementById('sb-sync-open');
+                if (!sbSync.key) {
+                    text.textContent = sbIsPhone ? 'Песни с Mac могут появляться здесь сами.' : 'Песни могут сами появляться на iPhone.';
+                    open.textContent = sbIsPhone ? '📷 Связать с Mac' : '🔗 Связать с iPhone';
+                    return;
+                }
+                const time = sbSync.at ? new Date(sbSync.at).toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' }) : '';
+                const day = sbSync.at && new Date(sbSync.at).toDateString() !== new Date().toDateString() ? `${new Date(sbSync.at).toLocaleDateString('ru')} ` : '';
+                text.textContent = sbSync.error ? `⚠️ ${sbSync.error}`
+                    : sbSync.running && !sbSync.at ? '🔄 Переношу песни…'
+                    : `✅ Песни переносятся сами.${time ? ` Последний раз: ${day}${time}.` : ''}`;
+                if (sbSync.tooBig.length) text.textContent += ` Не перенесутся, больше 40 МБ: ${sbSync.tooBig.join(', ')}.`;
+                open.textContent = 'Настроить';
+            }
+
+            function drawSyncCode() {
+                const cv = document.getElementById('sb-sync-code');
+                const grid = qrEncode(SYNC_CODE_START + sbSync.key.slice(SYNC_KEY_START.length));
+                const cell = 16, edge = 4;
+                cv.width = cv.height = (grid.length + edge * 2) * cell;
+                const c = cv.getContext('2d');
+                c.fillStyle = '#fff';
+                c.fillRect(0, 0, cv.width, cv.height);
+                c.fillStyle = '#000';
+                grid.forEach((row, r) => row.forEach((v, k) => { if (v) c.fillRect((k + edge) * cell, (r + edge) * cell, cell, cell); }));
+            }
+
+            function renderSyncPanel() {
+                const linked = Boolean(sbSync.key);
+                document.getElementById('sb-sync-setup').style.display = !linked && !sbIsPhone ? 'block' : 'none';
+                document.getElementById('sb-sync-camera').style.display = !linked && sbIsPhone ? 'block' : 'none';
+                document.getElementById('sb-sync-show').style.display = linked && !sbIsPhone ? 'block' : 'none';
+                document.getElementById('sb-sync-off').style.display = linked ? 'inline-flex' : 'none';
+                if (linked && !sbIsPhone) drawSyncCode();
+            }
+
+            function showSyncPanelError(message) {
+                const err = document.getElementById('sb-sync-err');
+                err.textContent = message || '';
+                err.classList.toggle('visible', Boolean(message));
+            }
+
+            let sbCamStream = null, sbCamTimer = null, sbCamSeq = 0;
+            function stopSyncCamera() {
+                sbCamSeq++;
+                clearTimeout(sbCamTimer);
+                if (sbCamStream) sbCamStream.getTracks().forEach(t => t.stop());
+                sbCamStream = null;
+                document.getElementById('sb-sync-video').srcObject = null;
+            }
+
+            async function startSyncCamera() {
+                stopSyncCamera();
+                const seq = sbCamSeq;
+                const video = document.getElementById('sb-sync-video');
+                try {
+                    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 1280 } }, audio: false });
+                    if (seq !== sbCamSeq) { stream.getTracks().forEach(t => t.stop()); return; }
+                    sbCamStream = stream;
+                    video.srcObject = stream;
+                    await video.play();
+                } catch (e) {
+                    if (seq !== sbCamSeq) return;
+                    showSyncPanelError('Камера не открылась. Нажмите «Связать с Mac» ещё раз и разрешите камеру.');
+                    return;
+                }
+                const cv = document.createElement('canvas');
+                cv.width = cv.height = 480;
+                const c = cv.getContext('2d', { willReadFrequently: true });
+                let n = 0;
+                const look = () => {
+                    if (seq !== sbCamSeq) return;
+                    const w = video.videoWidth, h = video.videoHeight;
+                    if (w && h) {
+                        // по очереди весь кадр и его середина: код бывает и крупным, и мелким
+                        const side = Math.min(w, h) * (n++ % 2 ? 0.6 : 1);
+                        c.drawImage(video, (w - side) / 2, (h - side) / 2, side, side, 0, 0, 480, 480);
+                        const text = qrScan(c.getImageData(0, 0, 480, 480).data, 480, 480);
+                        const key = text && text.startsWith(SYNC_CODE_START) ? SYNC_KEY_START + text.slice(SYNC_CODE_START.length) : '';
+                        if (SYNC_KEY_RE.test(key)) { closeSyncPanel(); linkSongbook(key); return; }
+                    }
+                    sbCamTimer = setTimeout(look, 120);
+                };
+                look();
+            }
+
+            function closeSyncPanel() {
+                stopSyncCamera();
+                document.getElementById('sb-sync-key').value = '';
+                document.getElementById('sb-sync-panel').style.display = 'none';
+            }
+
+            function linkSongbook(key) {
+                sbSync.key = key;
+                sbSync.at = 0;
+                sbSync.error = '';
+                sbSync.memo.remote = {};
+                saveSyncStore();
+                renderSyncBox();
+                showToast('✅ Устройство связано');
+                return runSongbookSync();
+            }
+
+            document.getElementById('sb-sync-open').addEventListener('click', () => {
+                const panel = document.getElementById('sb-sync-panel');
+                if (panel.style.display !== 'none') { closeSyncPanel(); return; }
+                showSyncPanelError('');
+                panel.style.display = 'block';
+                renderSyncPanel();
+                if (!sbSync.key && sbIsPhone) startSyncCamera();
+            });
+            document.getElementById('sb-sync-close').addEventListener('click', closeSyncPanel);
+            document.getElementById('sb-sync-make').addEventListener('click', () => {
+                const q = new URLSearchParams({ name: 'Pesennik', description: 'Перенос песен между Mac и iPhone', target_name: SYNC_REPO.split('/')[0], expires_in: 'none', contents: 'write' });
+                window.open(`https://github.com/settings/personal-access-tokens/new?${q}`, '_blank', 'noopener');
+            });
+            document.getElementById('sb-sync-connect').addEventListener('click', async () => {
+                const input = document.getElementById('sb-sync-key');
+                const btn = document.getElementById('sb-sync-connect');
+                const key = input.value.trim();
+                showSyncPanelError('');
+                if (!SYNC_KEY_RE.test(key)) { showSyncPanelError('Это не похоже на ключ. Он начинается с github_pat_. Скопируйте его целиком.'); return; }
+                btn.disabled = true;
+                try {
+                    await createSyncApi(key, window.fetch.bind(window)).list();
+                    input.value = '';
+                    await linkSongbook(key);
+                    renderSyncPanel();
+                } catch (err) {
+                    showSyncPanelError(err.code === 'key' ? `${err.message}.` : 'Не получилось проверить ключ. Проверьте интернет и нажмите ещё раз.');
+                }
+                btn.disabled = false;
+            });
+            document.getElementById('sb-sync-off').addEventListener('click', () => {
+                if (!confirm('Отключить перенос на этом устройстве? Песни на нём останутся.')) return;
+                clearTimeout(sbSync.timer);
+                Object.assign(sbSync, { key: '', at: 0, error: '', tooBig: [] });
+                sbSync.memo.remote = {};
+                saveSyncStore();
+                closeSyncPanel();
+                renderSyncBox();
+            });
+            document.addEventListener('visibilitychange', () => {
+                if (document.hidden) {
+                    if (sbCamStream) closeSyncPanel();
+                } else syncSongbookSoon(300);
+            });
+            window.addEventListener('online', () => syncSongbookSoon(300));
+            // связали или отключили в другой вкладке
+            window.addEventListener('storage', (e) => {
+                if (e.key !== SYNC_STORE || readSyncStore().key === sbSync.key) return;
+                loadSyncStore();
+                renderSyncBox();
+                syncSongbookSoon(300);
+            });
+            loadSyncStore();
+            renderSyncBox();
+
             document.getElementById('sb-ed-btn-cancel').addEventListener('click', () => {
                 if (confirmLeaveSongEditor()) closeSongEditor();
             });
@@ -16039,7 +16696,7 @@ async function unpackSongbook(blob) {
             renderExercisesHome();
             renderGuitarTab();
             initSongbookPwaAndBanners();
-            initSongbookStorageAndMigrate();
+            initSongbookStorageAndMigrate().then(() => runSongbookSync());
             renderPassportSummaryCard();
             syncAccuracyLevelUI();
             pickNewTarget(true);
