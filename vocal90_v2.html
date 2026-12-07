@@ -1993,6 +1993,8 @@
             cursor: default;
             text-decoration: none;
         }
+        /* аккорд после последнего слова стоит на той же высоте, что и остальные */
+        .g-song-line:has(.g-seg-txt:not(:empty)) .g-seg-txt:empty::before { content: "\200b"; }
         .g-seg-txt {
             color: var(--text-main);
             white-space: pre;
@@ -4535,7 +4537,7 @@ function chordToMidi(shape) {
 function parseSong(source) {
     const rows = String(source).replace(/\r\n?/g, '\n').split('\n').map(r => {
         let out = '';
-        for (const c of r.replace(/ /g, ' ')) out += c === '\t' ? ' '.repeat(8 - out.length % 8) : c;
+        for (const c of r.replace(/ /g, ' ')) out += c === '\t' ? ' '.repeat(8 - out.replace(/\p{M}/gu, '').length % 8) : c;
         return out.replace(/\s+$/, '');
     });
     const filler = /^(\||\|\||%|-|–|—|\(?[xх×]\s?\d+\)?|\d+[xх×]|N\.?C\.?)$/i;
@@ -4556,6 +4558,15 @@ function parseSong(source) {
         const inner = /^\[(.+)\]$/.exec(t);
         if (inner && !/[[\]]/.test(inner[1]) && !normalizeChord(inner[1])) return inner[1].replace(/:$/, '');
         return /^(куплет|припев|вступление|проигрыш|бридж|переход|кода|концовка|соло|verse|chorus|intro|outro|bridge|solo|pre-chorus|interlude)(\s*\d+)?\s*:?$/i.test(t) ? t.replace(/\s*:$/, '') : null;
+    };
+    // Знак ударения стоит над буквой и места в строке не занимает: столбец -> номер символа
+    const indexAtColumn = (row, column) => {
+        let i = 0;
+        for (; i < row.length && column > 0; column--) {
+            i++;
+            while (i < row.length && /\p{M}/u.test(row[i])) i++;
+        }
+        return i + column;
     };
     const inlineRe = /\[([^\][]+)\]/g;
     const build = (lyric, chords) => {
@@ -4610,7 +4621,7 @@ function parseSong(source) {
         if (chords) {
             const next = rows[i + 1];
             const hasLyric = next !== undefined && next.trim() && !chordsOf(next) && headingOf(next) === null && !/\[[^\][]+\]/.test(next);
-            lines.push({ kind: 'line', words: build(hasLyric ? next : '', chords) });
+            lines.push({ kind: 'line', words: hasLyric ? build(next, chords.map(c => ({ ...c, at: indexAtColumn(next, c.at) }))) : build('', chords) });
             if (hasLyric) i++;
             continue;
         }
@@ -14863,6 +14874,205 @@ async function unpackSongbook(blob) {
                 renderEditorPreview();
             }
 
+            // Вставка из Word. В простом тексте отступы табуляции теряются, и аккорды съезжают.
+            // В HTML от Word они есть: считаем, над какой буквой стоит каждый аккорд.
+            // Возвращает текст для поля или null, тогда вставка обычная
+            function wordPasteToSongText(html, plain) {
+                if (!html || !/mso-|urn:schemas-microsoft-com:office:word/i.test(html)) return null;
+                const doc = new DOMParser().parseFromString(html, 'text/html');
+                const rules = [];
+                doc.querySelectorAll('style').forEach(st => {
+                    const css = st.textContent.replace(/\/\*[\s\S]*?\*\//g, '').replace(/<!--|-->/g, '');
+                    for (const m of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) if (!m[1].includes('@')) rules.push([m[1].trim(), m[2]]);
+                });
+                const cache = new Map();
+                const declsOf = el => {
+                    if (cache.has(el)) return cache.get(el);
+                    const css = rules.filter(([sel]) => { try { return el.matches(sel); } catch (e) { return false; } }).map(r => r[1]);
+                    const out = {};
+                    for (const d of [...css, el.getAttribute('style') || ''].join(';').split(';')) {
+                        const at = d.indexOf(':');
+                        if (at < 0) continue;
+                        const name = d.slice(0, at).trim().toLowerCase();
+                        const value = d.slice(at + 1).replace(/\s+/g, ' ').trim();
+                        if (name === 'margin') {
+                            const v = value.split(' ');
+                            out['margin-left'] = v[3] || v[1] || v[0];
+                        } else out[name] = value;
+                    }
+                    cache.set(el, out);
+                    return out;
+                };
+                const inherited = (el, name) => {
+                    for (; el; el = el.parentElement) {
+                        const v = declsOf(el)[name];
+                        if (v) return v;
+                        if (name === 'font-weight' && /^(B|STRONG|H[1-6])$/.test(el.tagName)) return 'bold';
+                        if (name === 'font-style' && /^(I|EM)$/.test(el.tagName)) return 'italic';
+                    }
+                    return '';
+                };
+                const UNITS = { pt: 1, in: 72, cm: 28.3465, mm: 2.83465, pc: 12, px: 0.75 };
+                const toPt = v => {
+                    const m = /(-?[\d.]+)\s*(pt|in|cm|mm|pc|px)/i.exec(v || '');
+                    return m ? parseFloat(m[1]) * UNITS[m[2].toLowerCase()] : 0;
+                };
+                const ctx = document.createElement('canvas').getContext('2d');
+                const fontOf = el => {
+                    const family = (inherited(el, 'font-family') || '"Times New Roman"').replace(/(["']?)DejaVu Sans\1(?=,|$)/i, '"DejaVu Sans",Verdana');
+                    const weight = /bold|[6-9]00/.test(inherited(el, 'font-weight')) ? 'bold' : 'normal';
+                    const slant = /italic/.test(inherited(el, 'font-style')) ? 'italic' : 'normal';
+                    // в 10 раз крупнее, чтобы ширина не округлялась
+                    return `${slant} ${weight} ${(toPt(inherited(el, 'font-size')) || 12) * 10}px ${family}`;
+                };
+
+                // Строка: куски текста {text, font} и табуляции {tab: true}
+                const BLOCKS = 'p,h1,h2,h3,h4,h5,h6,li,div,pre';
+                const rows = [];
+                for (const p of doc.body.querySelectorAll(BLOCKS)) {
+                    if (p.querySelector(BLOCKS)) continue;
+                    let items = [], space = true;
+                    const flush = first => { rows.push({ p, items, first }); items = []; space = true; };
+                    let first = true;
+                    const walk = node => {
+                        if (node.nodeType === 3) {
+                            let text = '';
+                            for (const c of node.data.replace(/[ \t\r\n]+/g, ' ')) {
+                                if (c === ' ' && space) continue;
+                                space = c === ' ';
+                                text += c === ' ' ? ' ' : c;
+                            }
+                            if (text) items.push({ text, font: fontOf(node.parentElement) });
+                        } else if (node.nodeType === 1) {
+                            if (node.tagName === 'BR') { flush(first); first = false; return; }
+                            const tabs = parseInt(declsOf(node)['mso-tab-count'], 10);
+                            if (tabs) {
+                                for (let k = 0; k < Math.min(tabs, 50); k++) items.push({ tab: true });
+                                space = false;
+                            } else node.childNodes.forEach(walk);
+                        }
+                    };
+                    p.childNodes.forEach(walk);
+                    flush(first);
+                }
+                // Если хоть одна буква не совпала с обычной вставкой, не рискуем
+                const bare = s => s.replace(/[\s ]+/g, '');
+                if (bare(rows.map(r => r.items.map(i => i.text || '').join('')).join('')) !== bare(plain || '')) return null;
+
+                // Буквы строки с их местом на листе: {ch, x}, ударение остаётся при своей букве
+                const layout = ({ p, items, first }) => {
+                    const left = toPt(declsOf(p)['margin-left']);
+                    const stops = [];
+                    let kind = 'left';
+                    for (const t of (declsOf(p)['tab-stops'] || '').split(' ')) {
+                        if (/^(left|center|right|decimal)$/.test(t)) kind = t;
+                        else if (/\d/.test(t)) { stops.push({ at: toPt(t), kind }); kind = 'left'; }
+                    }
+                    stops.sort((a, b) => a.at - b.at);
+                    const step = toPt(inherited(p, 'tab-interval')) || 36;
+                    const widthOf = (text, font) => { ctx.font = font; return ctx.measureText(text).width / 10; };
+                    const cells = [];
+                    let x = left + (first ? toPt(declsOf(p)['text-indent']) : 0);
+                    items.forEach((it, n) => {
+                        if (it.tab) {
+                            let stop = stops.find(s => s.at > x + 0.05);
+                            if (x < left - 0.05 && (!stop || stop.at > left)) stop = { at: left, kind: 'left' };
+                            if (!stop) stop = { at: (Math.floor((x + 0.05) / step) + 1) * step, kind: 'left' };
+                            let after = 0;
+                            if (stop.kind !== 'left') for (let k = n + 1; k < items.length && !items[k].tab; k++) after += widthOf(items[k].text, items[k].font);
+                            const to = Math.max(x, stop.at - (stop.kind === 'center' ? after / 2 : after));
+                            for (let k = 0; k < 4; k++) cells.push({ ch: ' ', x: x + (to - x) * k / 4 });
+                            x = to;
+                            return;
+                        }
+                        for (let k = 0; k < it.text.length; k++) {
+                            if (/\p{M}/u.test(it.text[k]) && cells.length) cells[cells.length - 1].ch += it.text[k];
+                            else cells.push({ ch: it.text[k], x: x + widthOf(it.text.slice(0, k), it.font) });
+                        }
+                        x += widthOf(it.text, it.font);
+                    });
+                    while (cells.length && cells[cells.length - 1].ch === ' ') x = cells.pop().x;
+                    while (cells.length && cells[0].ch === ' ') cells.shift();
+                    return { cells, end: x, text: cells.map(c => c.ch).join(''), aligned: /center|right/.test(inherited(p, 'text-align')) };
+                };
+                const isChordRow = text => {
+                    if (!text || /[[\]]/.test(text)) return false;
+                    const parts = (parseSong(text)[0].words || []).flat();
+                    return parts.length > 0 && parts.every(q => q.chord && !q.text);
+                };
+                const isLyricRow = text => Boolean(text) && !/[[\]]/.test(text) && !isChordRow(text) && parseSong(text)[0].kind === 'line';
+
+                const lines = rows.map(layout);
+
+                // Шрифта из Word в браузере может не быть, тогда буквы шире или уже, и к концу строки аккорд уходит
+                // на букву-две. Подбираем ширину, при которой аккорды по всей песне встают точно на начала букв
+                const pairs = lines.slice(1).map((l, i) => [lines[i], l])
+                    .filter(([row, l], i) => rows[i].items.some(t => t.tab) && isChordRow(row.text) && isLyricRow(l.text));
+                const samples = pairs.flatMap(([row, l]) => {
+                    const from = l.cells[0].x, letter = (l.end - from) / l.cells.length;
+                    const marks = row.cells.filter((c, k) => c.ch !== ' ' && (!k || row.cells[k - 1].ch === ' ')).map(c => c.x - from);
+                    const starts = l.cells.filter(c => c.ch !== ' ').map(c => c.x - from);
+                    return marks.filter(x => x > letter * 2 && x < l.end - from - letter).map(x => ({ x, starts, letter }));
+                });
+                const missOf = k => samples.reduce((sum, { x, starts, letter }) => sum + Math.min(1, ...starts.map(v => ((v * k - x) / (letter * k)) ** 2)), 0) / samples.length;
+                let scale = 1;
+                if (samples.length >= 6) {
+                    let best = missOf(1);
+                    // при случайном совпадении среднее около 0,083: берём только явно лучшее
+                    const limit = Math.min(best * 0.75, Math.max(0.01, 0.083 - 0.26 / Math.sqrt(samples.length)));
+                    for (let k = 0.85; k <= 1.15; k += 0.0025) {
+                        const miss = missOf(k);
+                        if (miss < best && miss < limit) { best = miss; scale = k; }
+                    }
+                }
+                if (scale !== 1) new Set(pairs.map(q => q[1])).forEach(l => {
+                    const from = l.cells[0].x;
+                    l.cells.forEach(c => { c.x = from + (c.x - from) * scale; });
+                    l.end = from + (l.end - from) * scale;
+                });
+
+                const out = [];
+                let placed = 0;
+                for (let i = 0; i < lines.length; i++) {
+                    const row = lines[i], lyric = lines[i + 1];
+                    if (!isChordRow(row.text) || !lyric || !isLyricRow(lyric.text)) { out.push(row.text); continue; }
+                    if (row.aligned || lyric.aligned) return null;
+                    const { cells, end } = lyric;
+                    const letter = (end - cells[0].x) / cells.length;
+                    const chords = [];
+                    row.cells.forEach((c, k) => {
+                        if (c.ch === ' ') return;
+                        if (k && row.cells[k - 1].ch !== ' ') { chords[chords.length - 1].name += c.ch; return; }
+                        let at = cells.length + Math.max(0, Math.round((c.x - end) / letter)), best = Math.abs(c.x - end);
+                        cells.forEach((l, n) => {
+                            if (l.ch === ' ') return;
+                            // у начала слова небольшое преимущество: ширина букв в браузере и в Word чуть разная
+                            const d = Math.abs(c.x - l.x) - (!n || cells[n - 1].ch === ' ' ? letter * 0.3 : 0);
+                            if (d < best) { best = d; at = n; }
+                        });
+                        chords.push({ name: c.ch, at });
+                    });
+                    const tight = chords.some((c, k) => k && c.at <= chords[k - 1].at + chords[k - 1].name.length);
+                    if (tight && chords.every(c => normalizeChord(c.name))) {
+                        // Аккорды стоят теснее, чем их названия: строкой выше не поместятся, пишем внутри строки
+                        let text = '';
+                        for (let n = 0; n <= cells.length; n++) {
+                            const here = chords.filter(c => (n < cells.length ? c.at === n : c.at >= n));
+                            if (here.length && n === cells.length) text += ' ';
+                            text += here.map(c => `[${c.name}]`).join(n === cells.length ? ' ' : '') + (n < cells.length ? cells[n].ch : '');
+                        }
+                        out.push(text);
+                    } else {
+                        let top = '';
+                        for (const c of chords) top = (top ? top + ' ' : '').padEnd(c.at) + c.name;
+                        out.push(top, lyric.text);
+                    }
+                    placed++;
+                    i++;
+                }
+                return placed ? out.join('\n') : null;
+            }
+
             function renderEditorPreview() {
                 const previewCol = document.getElementById('sb-ed-preview-col');
                 const txt = document.getElementById('sb-ed-text').value || '';
@@ -15570,6 +15780,24 @@ async function unpackSongbook(blob) {
             // События редактора песни
             document.getElementById('sb-ed-title').addEventListener('input', () => { sbEditDirty = true; });
             document.getElementById('sb-ed-artist').addEventListener('input', () => { sbEditDirty = true; });
+            document.getElementById('sb-ed-text').addEventListener('paste', (e) => {
+                if (!e.clipboardData) return;
+                let text = null;
+                try {
+                    text = wordPasteToSongText(e.clipboardData.getData('text/html'), e.clipboardData.getData('text/plain'));
+                } catch (err) {
+                    console.warn('Вставка из Word:', err);
+                }
+                if (text === null) return;
+                e.preventDefault();
+                // insertText, чтобы работала отмена ⌘+Z
+                if (!document.execCommand('insertText', false, text)) {
+                    const ta = e.target;
+                    ta.setRangeText(text, ta.selectionStart, ta.selectionEnd, 'end');
+                    ta.dispatchEvent(new Event('input', { bubbles: true }));
+                }
+                showToast('Места аккордов взяты из Word');
+            });
             document.getElementById('sb-ed-text').addEventListener('input', () => {
                 sbEditDirty = true;
                 renderEditorPreview();
