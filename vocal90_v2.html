@@ -2259,6 +2259,13 @@
             min-height: 44px;
             padding: 6px 10px;
         }
+        .sb-bar-group { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+        .sb-bar-ctl { display: flex; align-items: center; gap: 4px; }
+        .sb-bar-cap { font-size: 13px; color: var(--text-muted); white-space: nowrap; }
+        /* В песне нет текста (только PDF): листать и увеличивать нечего */
+        .sb-bottom-bar.no-text #sb-bar-scroll,
+        .sb-bottom-bar.no-text .sb-bar-group { display: none; }
+        body .sb-bottom-bar.no-text:not(.has-audio) { display: none; }
 
         .sb-floating-chord {
             position: fixed;
@@ -2419,6 +2426,13 @@
             body.sb-viewing-song .toast { bottom: calc(68px + env(safe-area-inset-bottom, 0px)); }
             .sb-edit-sticky-actions { flex-wrap: nowrap; bottom: var(--sb-keyboard, 0px); }
             .sb-edit-sticky-actions .btn { flex: 1 1 0; padding: 8px; }
+        }
+        @media (max-width: 600px) {
+            .sb-bar-group { flex-direction: column; gap: 0; }
+            .sb-bar-ctl { gap: 1px; }
+            .sb-bar-cap { font-size: 11px; line-height: 13px; }
+            .sb-floating-chord, .sb-audio-drawer { bottom: calc(72px + env(safe-area-inset-bottom, 0px)); }
+            body.sb-viewing-song .toast { bottom: calc(76px + env(safe-area-inset-bottom, 0px)); }
         }
         @media (max-width: 480px) {
             body.sb-viewing-song #sb-bar-audio .sb-lbl { display: none; }
@@ -3511,7 +3525,7 @@
 
                     <div id="sb-view-rec-panel" class="g-rec-panel"></div>
                     <div class="warmup-btn-row" style="margin-top: 12px;">
-                        <button type="button" id="sb-btn-sing-done" class="btn btn-emerald sb-touch-btn">✓ Получилось (отметить 4-ю ступень)</button>
+                        <button type="button" id="sb-btn-sing-done" class="btn btn-emerald sb-touch-btn">✓ Я спел и сыграл эту песню целиком</button>
                     </div>
                 </div>
 
@@ -3550,11 +3564,21 @@
 
                 <div id="sb-bottom-bar" class="sb-bottom-bar">
                     <button type="button" id="sb-bar-scroll" class="btn btn-sky btn-sm"><span>▶</span><span class="sb-lbl">Прокрутка</span></button>
-                    <button type="button" id="sb-bar-spd-minus" class="btn btn-ghost btn-sm">−</button>
-                    <span id="sb-bar-spd-val" style="font-size: 12.5px; font-weight: 800; min-width: 24px; text-align: center;">3</span>
-                    <button type="button" id="sb-bar-spd-plus" class="btn btn-ghost btn-sm">+</button>
-                    <button type="button" id="sb-bar-size-minus" class="btn btn-ghost btn-sm">А−</button>
-                    <button type="button" id="sb-bar-size-plus" class="btn btn-ghost btn-sm">А+</button>
+                    <div class="sb-bar-group" role="group" aria-label="Скорость прокрутки">
+                        <span class="sb-bar-cap">Скорость</span>
+                        <div class="sb-bar-ctl">
+                            <button type="button" id="sb-bar-spd-minus" class="btn btn-ghost btn-sm" aria-label="Медленнее">−</button>
+                            <span id="sb-bar-spd-val" style="font-size: 12.5px; font-weight: 800; min-width: 24px; text-align: center;">3</span>
+                            <button type="button" id="sb-bar-spd-plus" class="btn btn-ghost btn-sm" aria-label="Быстрее">+</button>
+                        </div>
+                    </div>
+                    <div class="sb-bar-group" role="group" aria-label="Размер букв">
+                        <span class="sb-bar-cap">Размер букв</span>
+                        <div class="sb-bar-ctl">
+                            <button type="button" id="sb-bar-size-minus" class="btn btn-ghost btn-sm" aria-label="Буквы мельче">А−</button>
+                            <button type="button" id="sb-bar-size-plus" class="btn btn-ghost btn-sm" aria-label="Буквы крупнее">А+</button>
+                        </div>
+                    </div>
                     <button type="button" id="sb-bar-audio" class="btn btn-emerald btn-sm" style="display: none;" aria-label="Запись оригинала">🎵▶<span class="sb-lbl">Оригинал</span></button>
                 </div>
             </div>
@@ -14618,6 +14642,9 @@ async function unpackSongbook(blob) {
                 // Скорость прокрутки и размер текста на нижней панели
                 const curSpd = state.songbook.speeds[song.id] || 3;
                 document.getElementById('sb-bar-spd-val').textContent = String(curSpd);
+                const hasText = Boolean(lyricsBox1.textContent.trim() || lyricsBox2.textContent.trim());
+                document.getElementById('sb-bottom-bar').classList.toggle('no-text', !hasText);
+                if (!hasText && sbScroller.isRunning) sbScroller.toggle();
 
                 if (!withFiles) return;
                 const seq = ++sbRenderSeq;
@@ -14635,6 +14662,7 @@ async function unpackSongbook(blob) {
                 const barAudioBtn = document.getElementById('sb-bar-audio');
                 barAudioBtn.style.display = 'none';
                 barAudioBtn.dataset.hasAudio = '0';
+                document.getElementById('sb-bottom-bar').classList.remove('has-audio');
                 stopSongbookAudio();
                 if (sbAudioEl) {
                     try { sbAudioEl.removeAttribute('src'); sbAudioEl.load(); } catch (e) {}
@@ -14734,6 +14762,7 @@ async function unpackSongbook(blob) {
                         setupSongbookAudioPlayer(aurl);
                         barAudioBtn.style.display = 'inline-flex';
                         barAudioBtn.dataset.hasAudio = '1';
+                        document.getElementById('sb-bottom-bar').classList.add('has-audio');
                         setBarAudioLabel(false);
                     }
                 }
@@ -15402,7 +15431,7 @@ async function unpackSongbook(blob) {
 
             document.getElementById('sb-btn-sing-done').addEventListener('click', () => {
                 markSingStepDone(4);
-                showToast('✅ Четвёртая ступень «Гитары» отмечена!');
+                showToast('✅ Отмечено в «Гитаре», раздел «Пою и играю»');
             });
 
             // Нижняя панель (прокрутка, размер, оригинал)
