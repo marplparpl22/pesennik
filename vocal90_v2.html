@@ -3516,6 +3516,10 @@
                         </div>
                     </div>
 
+                    <div id="sb-add-text-box" class="inset-box" style="display: none; text-align: center; margin-bottom: 12px;">
+                        <button type="button" id="sb-btn-add-text" class="btn btn-sky sb-touch-btn">➕ Добавить текст с аккордами</button>
+                        <p style="font-size: 13px; color: var(--text-muted); margin: 8px 0 0;">Появятся рисунки аккордов, и текст сможет сам прокручиваться.</p>
+                    </div>
                     <div id="sb-lyrics-versions-grid" class="sb-versions-grid">
                         <div id="sb-lyrics-box" class="sb-view-lyrics-box"></div>
                         <div id="sb-lyrics-box-2" class="sb-view-lyrics-box" style="display: none;"></div>
@@ -14645,6 +14649,8 @@ async function unpackSongbook(blob) {
                 const hasText = Boolean(lyricsBox1.textContent.trim() || lyricsBox2.textContent.trim());
                 document.getElementById('sb-bottom-bar').classList.toggle('no-text', !hasText);
                 if (!hasText && sbScroller.isRunning) sbScroller.toggle();
+                document.getElementById('sb-add-text-box').style.display = hasText ? 'none' : 'block';
+                lyricsGrid.style.display = hasText ? '' : 'none';
 
                 if (!withFiles) return;
                 const seq = ++sbRenderSeq;
@@ -15050,6 +15056,14 @@ async function unpackSongbook(blob) {
                 return `${cleaned || 'Песня'}.v90songs`;
             }
 
+            // Chrome отправляет только файлы знакомых ему видов, поэтому там копия идёт как .txt. При загрузке смотрим на содержимое, а не на имя
+            function makeShareFile(blob, filename) {
+                if (typeof File !== 'function') return null;
+                return /Chrome\//.test(navigator.userAgent || '')
+                    ? new File([blob], filename.replace(/\.v90songs$/, '.txt'), { type: 'text/plain' })
+                    : new File([blob], filename, { type: 'application/octet-stream' });
+            }
+
             async function prepareBackupForSongs(songsSubset, includeFiles, filename, statusEl, sendBtn, dlBtn) {
                 statusEl.textContent = 'Готовлю копию…';
                 sendBtn.style.display = 'none';
@@ -15065,9 +15079,12 @@ async function unpackSongbook(blob) {
                 const blob = packSongbook(songsSubset, preparedFiles);
                 statusEl.textContent = `Готово (${formatMbLabel(blob.size)})`;
 
-                const fileObj = typeof File === 'function' ? new File([blob], filename, { type: 'application/octet-stream' }) : null;
+                const fileObj = makeShareFile(blob, filename);
                 const canShareFiles = Boolean(fileObj && navigator.share && navigator.canShare && navigator.canShare({ files: [fileObj] }));
-                if (canShareFiles) sendBtn.style.display = 'inline-flex';
+                if (canShareFiles) {
+                    sendBtn.style.display = 'inline-flex';
+                    statusEl.textContent += '. «Отправить» передаёт сразу на другое устройство, в «Загрузках» ничего не остаётся.';
+                }
                 dlBtn.style.display = 'inline-flex';
                 return { blob, filename };
             }
@@ -15085,8 +15102,8 @@ async function unpackSongbook(blob) {
 
             async function triggerShareOrDownload(blob, filename) {
                 try {
-                    const fObj = new File([blob], filename, { type: 'application/octet-stream' });
-                    if (navigator.share && navigator.canShare && navigator.canShare({ files: [fObj] })) {
+                    const fObj = makeShareFile(blob, filename);
+                    if (fObj && navigator.share && navigator.canShare && navigator.canShare({ files: [fObj] })) {
                         await navigator.share({ files: [fObj] });
                         return;
                     }
@@ -15094,6 +15111,7 @@ async function unpackSongbook(blob) {
                     if (err && err.name === 'AbortError') return; // отмена окна отправки – не ошибка
                 }
                 triggerBlobDownload(blob, filename);
+                showToast('Отправить не получилось, поэтому файл скачан');
             }
 
             // ---------- Инициализация PWA и обработчики Песенника ----------
@@ -15374,6 +15392,20 @@ async function unpackSongbook(blob) {
 
             document.getElementById('sb-menu-edit').addEventListener('click', handleEditCurrentSong);
             document.getElementById('sb-desk-edit').addEventListener('click', handleEditCurrentSong);
+            document.getElementById('sb-btn-add-text').addEventListener('click', () => {
+                const song = sbSongs.find(s => s.id === sbCurrentSongId);
+                if (!song) return;
+                const verId = sbActiveVersionId;
+                openSongEditor(song);
+                if (sbDraft.versions.some(v => v.id === verId)) {
+                    sbEditActiveVerId = verId;
+                    loadActiveVersionIntoTextarea();
+                    renderEditorVersionsBar();
+                }
+                const ta = document.getElementById('sb-ed-text');
+                ta.focus({ preventScroll: true });
+                ta.scrollIntoView({ block: 'center' });
+            });
             document.getElementById('sb-menu-delete').addEventListener('click', handleDeleteCurrentSong);
             document.getElementById('sb-desk-delete').addEventListener('click', handleDeleteCurrentSong);
             document.getElementById('sb-menu-share').addEventListener('click', handleShareCurrentSong);
