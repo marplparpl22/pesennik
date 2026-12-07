@@ -1,6 +1,6 @@
 {
-  "name": "Вокал 90 – Песенник",
-  "short_name": "Песенник",
+  "name": "Вокал-Песенник",
+  "short_name": "Вокал-Песенник",
   "lang": "ru",
   "start_url": "./vocal90_v2.html#songbook",
   "scope": "./",
